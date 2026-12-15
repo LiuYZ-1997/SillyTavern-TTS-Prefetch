@@ -15,11 +15,14 @@
 //      合成完成就补填下一段。v2.0.0 每批只试填一次，第二轮首段
 //      收集时路数被上一轮预合成占满就整批放弃，第二段只能等轮到
 //      它才开始合成，首段结束就停一截；v2.0.1 修这个。
+//   7. 队列一有新消息就提前预合成（不等首段正式合成才启动）：
+//      每轮前三段停、第四段才接上，就是管线慢三段填满；
+//      提前启动 + 往后排 6 段，首段播放时后面已经备好。
 // 不改声线、模型、预设，不加标记；选项/变量沿用默认 TTS 现有正则清洗。
 // 没有设置界面，扩展勾上即生效，取消勾选即恢复原样。
 
-const CONCURRENCY = 4; // 同时合成路数：当前段 + 后面 3 段
-const LOOKAHEAD = 3;   // 每次往后预合成的段数
+const CONCURRENCY = 4; // 同时合成路数
+const LOOKAHEAD = 6;   // 往后排队预合成的段数（路数仍 4，多的排队等补填）
 const MAX_CACHE = 24;
 const DEFAULT_VOICE_MARKER = '[Default Voice]';
 const DISABLED_VOICE_MARKER = 'disabled';
@@ -182,7 +185,10 @@ export function isTtsDebugSnapshot(value) {
 export function captureTtsState(env) {
     let captured = null;
     env.setStringify((value, replacer, space) => {
-        if (isTtsDebugSnapshot(value)) captured = value;
+        if (isTtsDebugSnapshot(value)) {
+            captured = value;
+            return '{}'; // 只为拿队列，不真序列化整个队列（轮询时省开销）
+        }
         return env.stringify(value, replacer, space);
     });
     env.setLog(() => {});
@@ -420,21 +426,23 @@ export function createController(options = {}) {
         }
         if (!resolved || resolved.voiceId == null || resolved.voiceId === '') {
             // 解析不到就用当前段的声线兜底（通常是同一个角色），
-            // 不要像旧版那样直接放弃预合成。
+            // 不要像旧版那样直接放弃预合成。提前预合成时没有当前段，
+            // 兜底声线为空就跳过这一段，等正式合成时再处理。
+            if (request.voiceId == null || request.voiceId === '') return null;
             resolved = { voiceId: request.voiceId, voiceMapKey: request.voiceMapKey ?? '' };
         }
         voiceCache.set(cacheKey, resolved);
         return { ...item, ...resolved };
     }
 
-    async function collectCandidates(request, epochAtStart) {
+    async function collectCandidates(request, epochAtStart, limit = lookahead) {
         const queue = request.queue;
         if (!Array.isArray(queue) || !queue.length) return [];
         await promoteRawJobs(queue, request.expandJob);
         if (epoch !== epochAtStart) return [];
         const candidates = [];
         for (const job of queue) {
-            if (candidates.length >= lookahead) break;
+            if (candidates.length >= limit) break;
             let pieces = [];
             try {
                 pieces = await request.expandJob(job);
@@ -442,7 +450,7 @@ export function createController(options = {}) {
                 continue;
             }
             for (const piece of pieces || []) {
-                if (candidates.length >= lookahead) break;
+                if (candidates.length >= limit) break;
                 if (!piece?.text || !String(piece.text).trim()) continue;
                 const item = await resolveItemVoice(
                     { text: piece.text, name: piece.name, segmentType: piece.segmentType },
@@ -475,6 +483,39 @@ export function createController(options = {}) {
         }
     }
 
+    /** 收集队列前面几段进待预合成队列并 pump（合并去重，不冲掉旧的）。 */
+    async function enqueueCandidates(request, limit = lookahead) {
+        const epochAtStart = epoch;
+        const seq = ++collectSeq;
+        const candidates = await collectCandidates(request, epochAtStart, limit);
+        if (epoch !== epochAtStart || seq < desiredSeq) return candidates;
+        desiredSeq = seq;
+        const seen = new Set(desired.map(item => keyOf(request.providerId, item)));
+        for (const item of candidates) {
+            const key = keyOf(request.providerId, item);
+            const existing = cache.get(key);
+            if (existing && existing.epoch === epochAtStart) continue;
+            if (!seen.has(key)) { desired.push(item); seen.add(key); }
+        }
+        desired = desired.slice(0, 16);
+        desiredContext = {
+            providerId: request.providerId,
+            callOriginal: request.callOriginal,
+            epoch: epochAtStart,
+        };
+        pump();
+        return candidates;
+    }
+
+    /**
+     * 队列一有新消息就提前预合成：含首段在内收 lookahead+1 段，
+     * 不等首段正式合成才启动管线，治每轮前三段停、第四段才接上。
+     */
+    async function prefetchFromQueue(request) {
+        if (!Array.isArray(request.queue) || !request.queue.length) return [];
+        return enqueueCandidates(request, lookahead + 1);
+    }
+
     /**
      * 默认 TTS 每次调用 generateTts 都走这里。
      * 当前段立刻开始合成（或命中预合成），后面几段同时并行预合成。
@@ -492,27 +533,7 @@ export function createController(options = {}) {
 
         // 预备队伍：收集后面几段进全局待预合成队列，pump 填满路数；
         // 路数被占满时排队等，任何一路完成都会再 pump。
-        const seq = ++collectSeq;
-        const pipeline = (async () => {
-            const candidates = await collectCandidates(request, epochAtStart);
-            if (epoch !== epochAtStart || seq < desiredSeq) return;
-            desiredSeq = seq;
-            // 合并而不是替换：还没启动的旧待预合成段落不能被新一批冲掉，
-            // 否则路数满时排队的段落又会丢、轮到时才开始合成。
-            const seen = new Set(desired.map(item => keyOf(request.providerId, item)));
-            for (const item of candidates) {
-                const key = keyOf(request.providerId, item);
-                if (!seen.has(key)) { desired.push(item); seen.add(key); }
-            }
-            desired = desired.slice(0, 12);
-            desiredContext = {
-                providerId: request.providerId,
-                callOriginal: request.callOriginal,
-                epoch: epochAtStart,
-            };
-            pump();
-        })();
-        pipeline.catch(error => log('预合成流水线失败', error));
+        enqueueCandidates(request).catch(error => log('预合成流水线失败', error));
 
         let packed;
         try {
@@ -535,6 +556,7 @@ export function createController(options = {}) {
 
     return {
         onGenerate,
+        prefetchFromQueue,
         cancel(reason = '') {
             epoch += 1;
             cache.clear();
@@ -694,21 +716,14 @@ async function init() {
         return stack.includes('previewTtsVoice') || stack.includes('tts_preview');
     }
 
-    async function handleGenerate(provider, original, text, voiceId, voiceMapKey) {
-        if (isSystemProvider(provider) || calledFromPreview()) {
-            return original.call(provider, text, voiceId, voiceMapKey);
-        }
-        const captured = takeSnapshot();
-        const ttsSettings = extensionSettings.tts || {};
-        if (!ttsSettings.narrate_by_paragraphs) {
-            // 整条读只有一次合成，没有段间可治，原样放行。
-            return original.call(provider, text, voiceId, voiceMapKey);
-        }
-        return controller.onGenerate({
+    let lastProvider = null; // {provider, original} 提前预合成要用实例
+    function rememberProvider(provider, original) {
+        if (provider && typeof original === 'function') lastProvider = { provider, original };
+    }
+
+    function buildRequest(provider, original, captured, ttsSettings, extra = {}) {
+        return {
             providerId: providerIdOf(provider),
-            text,
-            voiceId,
-            voiceMapKey,
             queue: captured?.ttsJobQueue || [],
             callOriginal: (nextText, nextVoiceId, nextVoiceMapKey) => {
                 // 同步段防递归：供应商内部若再调 this.generateTts，不绕回包装。
@@ -742,7 +757,43 @@ async function init() {
                 if (!voice || voice.voice_id == null || voice.voice_id === '') return null;
                 return { voiceId: voice.voice_id, voiceMapKey: key };
             },
-        });
+            ...extra,
+        };
+    }
+
+    async function handleGenerate(provider, original, text, voiceId, voiceMapKey) {
+        rememberProvider(provider, original);
+        if (isSystemProvider(provider) || calledFromPreview()) {
+            return original.call(provider, text, voiceId, voiceMapKey);
+        }
+        const captured = takeSnapshot();
+        const ttsSettings = extensionSettings.tts || {};
+        if (!ttsSettings.narrate_by_paragraphs) {
+            // 整条读只有一次合成，没有段间可治，原样放行。
+            return original.call(provider, text, voiceId, voiceMapKey);
+        }
+        return controller.onGenerate(buildRequest(provider, original, captured, ttsSettings, {
+            text,
+            voiceId,
+            voiceMapKey,
+        }));
+    }
+
+    // 队列轮询提前预合成：新消息一入队就启动首段起的预合成，
+    // 不等 worker 转片段、首段正式合成才开始填管线。
+    let pollCollecting = false;
+    function pollQueueForPrefetch() {
+        if (pollCollecting || !lastProvider) return;
+        const ttsSettings = extensionSettings.tts || {};
+        if (!ttsSettings.enabled || !ttsSettings.narrate_by_paragraphs) return;
+        if (isSystemProvider(lastProvider.provider)) return;
+        const captured = takeSnapshot();
+        if (!captured?.ttsJobQueue?.length) return;
+        pollCollecting = true;
+        controller.prefetchFromQueue(
+            buildRequest(lastProvider.provider, lastProvider.original, captured, ttsSettings),
+        ).catch(error => console.info('[TTS预备队伍] 提前预合成失败', error))
+            .finally(() => { pollCollecting = false; });
     }
 
     function wrapProviderClass(Provider) {
@@ -757,6 +808,18 @@ async function init() {
         }
         wrappedGenerateTts.__ttsPrefetchWrapped = true;
         Provider.prototype.generateTts = wrappedGenerateTts;
+        // 提前预合成要供应商实例：getVoice/checkReady 在首段合成前就会被调，
+        // 抓住实例后队列一有新消息就能启动预合成。
+        for (const method of ['getVoice', 'fetchTtsVoiceObjects', 'checkReady']) {
+            const originalMethod = Provider.prototype[method];
+            if (typeof originalMethod !== 'function' || originalMethod.__ttsPrefetchCapture) continue;
+            const wrappedMethod = function (...args) {
+                rememberProvider(this, original);
+                return originalMethod.apply(this, args);
+            };
+            wrappedMethod.__ttsPrefetchCapture = true;
+            Provider.prototype[method] = wrappedMethod;
+        }
         status.wrappedProviders += 1;
     }
 
@@ -802,7 +865,13 @@ async function init() {
     }
     document.addEventListener('click', (event) => {
         const target = event.target;
-        if (!(target instanceof Element) || !target.closest('#ttsExtensionMenuItem')) return;
+        if (!(target instanceof Element)) return;
+        if (target.closest('.mes_narrate') || target.closest('#ttsExtensionNarrateAll')) {
+            // 点单条/全部朗读会 reset 队列重读，先丢旧预合成防串段。
+            controller.cancel('narrate-one');
+            return;
+        }
+        if (!target.closest('#ttsExtensionMenuItem')) return;
         const captured = captureBrowserTtsState();
         const busy = Boolean(captured && (
             captured.ttsJobQueue.length > 0
@@ -813,6 +882,7 @@ async function init() {
         if (!captured || busy) controller.cancel('stop');
     }, true);
     document.querySelector('#tts_provider')?.addEventListener('change', () => controller.cancel('provider'));
+    setInterval(pollQueueForPrefetch, 250);
 
     globalThis.ttsPrefetchStatus = status;
     console.info(

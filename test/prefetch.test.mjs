@@ -64,7 +64,7 @@ function makeWorld({ synthMs = 300, playMs = 120, contentType = 'audio/mpeg', fa
         });
     };
 
-    const controller = createController({ concurrency: 4, lookahead: 3 });
+    const controller = createController({ concurrency: 4, lookahead: 6 });
     const ttsJobQueue = worldLines.map(mes => ({ mes, name: '道渊', id: 1, manual: true }));
     const audioJobQueue = [];
     let currentTtsJob = null;
@@ -150,7 +150,7 @@ function makeWorld({ synthMs = 300, playMs = 120, contentType = 'audio/mpeg', fa
     }
 
     return {
-        controller, started, played, gaps, worker, ttsJobQueue, audioJobQueue,
+        controller, started, played, gaps, worker, ttsJobQueue, audioJobQueue, callOriginal,
         queues: () => ({ tts: ttsJobQueue.length, audio: audioJobQueue.length }),
         async run(maxMs = 8000, targetCount = worldExpected.length) {
             const timer = setInterval(worker, 100);
@@ -248,7 +248,7 @@ function makeWorld({ synthMs = 300, playMs = 120, contentType = 'audio/mpeg', fa
             headers: { 'Content-Type': 'audio/mpeg' },
         });
     };
-    const controller = createController({ concurrency: 4, lookahead: 3 });
+    const controller = createController({ concurrency: 4, lookahead: 6 });
     const job = (segmentText) => ({ name: '道渊', segmentType: 'other', segmentText, mes: segmentText });
     const expandJob = async (j) => [{ text: j.segmentText, name: j.name, segmentType: 'other' }];
     const request = (text, queue) => ({
@@ -293,6 +293,56 @@ function makeWorld({ synthMs = 300, playMs = 120, contentType = 'audio/mpeg', fa
     assert.equal(world.started.length, all.length, '两轮每段只合成一次');
     assert.ok(world.gaps.every(g => g < 150), `两轮段间空等应远小于合成 250ms，实际 ${world.gaps}`);
     console.log('场景7 连续两轮 OK');
+}
+
+// 场景8：队列一入队就提前预合成含首段，不等首段正式合成才启动管线
+{
+    const started = [];
+    const callOriginal = async (text) => {
+        started.push(text);
+        await sleep(250);
+        return new Response(new TextEncoder().encode(text), {
+            headers: { 'Content-Type': 'audio/mpeg' },
+        });
+    };
+    const controller = createController({ concurrency: 4, lookahead: 6 });
+    const texts = ['提前一段。', '提前二段。', '提前三段。', '提前四段。', '提前五段。', '提前六段。', '提前七段。'];
+    const queue = texts.map(segmentText => ({ name: '道渊', segmentType: 'other', segmentText, mes: segmentText }));
+    const request = {
+        providerId: 1, voiceId: 'rem', voiceMapKey: '道渊', queue, callOriginal,
+        expandJob: async (j) => [{ text: j.segmentText, name: j.name, segmentType: 'other' }],
+        resolveVoice: async () => null,
+    };
+    await controller.prefetchFromQueue(request);
+    assert.deepEqual(started, texts.slice(0, 4), '入队即并行预合成首段起 4 段');
+    assert.equal(controller.desiredCount, 3, '后面 3 段排队等路数补填');
+    const response = await controller.onGenerate({ ...request, text: texts[0], queue: queue.slice(1) });
+    assert.equal(await (await response.blob()).text(), texts[0], '首段命中提前预合成');
+    await sleep(600);
+    assert.deepEqual(started, texts, '七段都已启动预合成，每段一次');
+    console.log('场景8 入队提前预合成 OK');
+}
+
+// 场景9：慢合成 + 短播放，前三段也不等（提前预合成填满管线）
+{
+    const texts = ['短一段。', '短二段。', '短三段。', '短四段。', '短五段。', '短六段。', '短七段。'];
+    const world = makeWorld({
+        synthMs: 400, playMs: 100,
+        worldLines: texts, worldExpected: texts,
+    });
+    // 模拟队列轮询：worker 启动前先提前预合成
+    await world.controller.prefetchFromQueue({
+        providerId: 1, voiceId: 'rem', voiceMapKey: '道渊',
+        queue: world.ttsJobQueue, callOriginal: world.callOriginal,
+        expandJob: j => expandTtsJob(j, settings, {}),
+        resolveVoice: async () => null,
+    });
+    await world.run(8000, texts.length);
+    console.log('场景9 播放:', world.played, '段间空等(ms):', world.gaps);
+    assert.deepEqual(world.played, texts, '每段播自己，不停止');
+    assert.equal(world.started.length, texts.length, '每段只合成一次');
+    assert.ok(world.gaps.every(g => g < 150), `前三段段间空等应远小于合成 400ms，实际 ${world.gaps}`);
+    console.log('场景9 慢合成短播放前三段不等 OK');
 }
 
 console.log('全部测试通过');
