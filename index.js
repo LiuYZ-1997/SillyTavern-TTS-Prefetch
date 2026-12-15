@@ -10,7 +10,11 @@
 //   3. 音频一进播放队列就叫醒 worker，不等一秒轮询；
 //   4. 每段只合成一次，轮到时用缓存音频；预合成失败轮到时重试，
 //      不停队列；桥回非 audio/* 类型时纠正，防默认 TTS 抛错停住；
-//   5. 点停止/切聊天/划消息后，未播的预合成音频按代次丢弃，不串段。
+//   5. 点停止/切聊天/划消息后，未播的预合成音频按代次丢弃，不串段；
+//   6. 预取是全局调度：收集到的待预合成段落排队等路数，任何一路
+//      合成完成就补填下一段。v2.0.0 每批只试填一次，第二轮首段
+//      收集时路数被上一轮预合成占满就整批放弃，第二段只能等轮到
+//      它才开始合成，首段结束就停一截；v2.0.1 修这个。
 // 不改声线、模型、预设，不加标记；选项/变量沿用默认 TTS 现有正则清洗。
 // 没有设置界面，扩展勾上即生效，取消勾选即恢复原样。
 
@@ -303,6 +307,12 @@ export function createController(options = {}) {
     const pending = new Map(); // promise -> epoch
     const voiceCache = new Map();
     let epoch = 1;
+    // 待预合成段落（最新一批收集结果）+ 它所属的请求上下文。
+    // 路数被占满时先排在这里，任何一路完成就 pump 补填，不整批放弃。
+    let desired = [];
+    let desiredContext = null;
+    let desiredSeq = 0;
+    let collectSeq = 0;
 
     function keyOf(providerId, item) {
         return [providerId, item.voiceId ?? '', item.voiceMapKey ?? '', item.text].join('\u0000');
@@ -323,6 +333,9 @@ export function createController(options = {}) {
         const existing = cache.get(key);
         if (existing && existing.epoch === epochAtStart) {
             log(prefetched ? '已在预合成' : '命中预合成', item.text);
+            // 命中已在合成/已合成的段时也要在它完成时补填待预合成段落，
+            // 否则第二轮首段命中缓存、路数又被占满时，后面段落没人启动。
+            if (onDone) existing.promise.then(onDone, onDone);
             return existing.promise;
         }
         log(prefetched ? '预合成' : '合成', item.text);
@@ -443,6 +456,26 @@ export function createController(options = {}) {
     }
 
     /**
+     * 全局补填：路数有空就从待预合成段落里启动下一段。
+     * 收集完成、任何一路合成完成/失败、命中缓存完成时都调用；
+     * 路数被上一轮预合成占满时段落先排队等，不整批放弃。
+     */
+    function pump() {
+        if (!desiredContext || desiredContext.epoch !== epoch) return;
+        while (desired.length) {
+            const activePending = [...pending.values()].filter(e => e === epoch).length;
+            if (activePending >= concurrency) return;
+            const item = desired.shift();
+            const key = keyOf(desiredContext.providerId, item);
+            const existing = cache.get(key);
+            if (existing && existing.epoch === epoch) continue;
+            startSynthesis(
+                desiredContext.providerId, item, desiredContext.callOriginal, epoch, true, pump,
+            );
+        }
+    }
+
+    /**
      * 默认 TTS 每次调用 generateTts 都走这里。
      * 当前段立刻开始合成（或命中预合成），后面几段同时并行预合成。
      */
@@ -455,38 +488,48 @@ export function createController(options = {}) {
         };
         const currentKey = keyOf(request.providerId, current);
         const existedBefore = cache.has(currentKey) && cache.get(currentKey).epoch === epochAtStart;
+        desired = desired.filter(item => keyOf(request.providerId, item) !== currentKey);
 
-        // 预备队伍：收集后面几段并填满并发路数；某路完成就补下一段。
-        const batch = { candidates: [], index: 0 };
-        const fill = () => {
-            if (epoch !== epochAtStart) return;
-            while (batch.index < batch.candidates.length) {
-                const activePending = [...pending.values()].filter(e => e === epochAtStart).length;
-                if (activePending >= concurrency) return;
-                const item = batch.candidates[batch.index++];
-                if (cache.has(keyOf(request.providerId, item))) continue;
-                startSynthesis(request.providerId, item, request.callOriginal, epochAtStart, true, fill);
-            }
-        };
+        // 预备队伍：收集后面几段进全局待预合成队列，pump 填满路数；
+        // 路数被占满时排队等，任何一路完成都会再 pump。
+        const seq = ++collectSeq;
         const pipeline = (async () => {
-            batch.candidates = await collectCandidates(request, epochAtStart);
-            fill();
+            const candidates = await collectCandidates(request, epochAtStart);
+            if (epoch !== epochAtStart || seq < desiredSeq) return;
+            desiredSeq = seq;
+            // 合并而不是替换：还没启动的旧待预合成段落不能被新一批冲掉，
+            // 否则路数满时排队的段落又会丢、轮到时才开始合成。
+            const seen = new Set(desired.map(item => keyOf(request.providerId, item)));
+            for (const item of candidates) {
+                const key = keyOf(request.providerId, item);
+                if (!seen.has(key)) { desired.push(item); seen.add(key); }
+            }
+            desired = desired.slice(0, 12);
+            desiredContext = {
+                providerId: request.providerId,
+                callOriginal: request.callOriginal,
+                epoch: epochAtStart,
+            };
+            pump();
         })();
         pipeline.catch(error => log('预合成流水线失败', error));
 
         let packed;
         try {
             packed = await startSynthesis(
-                request.providerId, current, request.callOriginal, epochAtStart, false, fill,
+                request.providerId, current, request.callOriginal, epochAtStart, false, pump,
             );
         } catch (error) {
             if (!existedBefore || epoch !== epochAtStart) throw error;
             // 命中的是之前预合成失败的那次，正式轮到时重新合成一次，不停队列。
             log('预合成失败，正式重试', current.text);
             packed = await startSynthesis(
-                request.providerId, current, request.callOriginal, epochAtStart, false, fill,
+                request.providerId, current, request.callOriginal, epochAtStart, false, pump,
             );
         }
+        // 当前段合成/命中完成后再 pump 一次：收集可能刚结束、
+        // 或路数刚空出来，确保后面段落已经启动。
+        pump();
         return replayPacked(packed, epochAtStart);
     }
 
@@ -496,11 +539,14 @@ export function createController(options = {}) {
             epoch += 1;
             cache.clear();
             voiceCache.clear();
+            desired = [];
+            desiredContext = null;
             if (reason) log('清队列', reason);
         },
         get epoch() { return epoch; },
         get pendingCount() { return [...pending.values()].filter(e => e === epoch).length; },
         get cacheSize() { return cache.size; },
+        get desiredCount() { return desired.length; },
     };
 }
 
@@ -550,7 +596,12 @@ function installEarlyCapture() {
         const originalAdd = proto.addEventListener;
         proto.addEventListener = function patchedAddEventListener(type, listener, options) {
             if (this?.id === 'tts_audio') {
-                ttsAudio = this;
+                if (ttsAudio !== this) {
+                    ttsAudio = this;
+                    // 首段播完立刻叫醒 worker 看队列（延迟重试等默认
+                    // ended 处理器把 processorReady 复位），不等一秒轮询。
+                    originalAdd.call(this, 'ended', () => schedulePlaybackKick());
+                }
                 if (type === 'ended' && typeof listener === 'function') endedHandler = listener;
             }
             return originalAdd.call(this, type, listener, options);

@@ -44,7 +44,7 @@ console.log('文本预测 OK');
 // worker 每 100ms 一轮（真机 1000ms）：processTtsQueue + processAudioJobQueue 同轮跑，
 // 前者异步，后者看不到刚合成完的音频，要等下一轮或被 kick 叫醒。
 // 原始行 job 一轮只转成片段，下一轮才合成。音频内容 = 文本本身，抓串段。
-function makeWorld({ synthMs = 300, playMs = 120, contentType = 'audio/mpeg', failOnce = null } = {}) {
+function makeWorld({ synthMs = 300, playMs = 120, contentType = 'audio/mpeg', failOnce = null, worldLines = lines, worldExpected = expected } = {}) {
     const started = [];
     const played = [];
     const gaps = [];
@@ -65,7 +65,7 @@ function makeWorld({ synthMs = 300, playMs = 120, contentType = 'audio/mpeg', fa
     };
 
     const controller = createController({ concurrency: 4, lookahead: 3 });
-    const ttsJobQueue = lines.map(mes => ({ mes, name: '道渊', id: 1, manual: true }));
+    const ttsJobQueue = worldLines.map(mes => ({ mes, name: '道渊', id: 1, manual: true }));
     const audioJobQueue = [];
     let currentTtsJob = null;
     let currentAudioJob = null;
@@ -152,11 +152,11 @@ function makeWorld({ synthMs = 300, playMs = 120, contentType = 'audio/mpeg', fa
     return {
         controller, started, played, gaps, worker, ttsJobQueue, audioJobQueue,
         queues: () => ({ tts: ttsJobQueue.length, audio: audioJobQueue.length }),
-        async run(maxMs = 8000) {
+        async run(maxMs = 8000, targetCount = worldExpected.length) {
             const timer = setInterval(worker, 100);
             worker();
             const t0 = Date.now();
-            while (played.length < expected.length && Date.now() - t0 < maxMs) {
+            while (played.length < targetCount && Date.now() - t0 < maxMs) {
                 await sleep(20);
             }
             clearInterval(timer);
@@ -235,6 +235,64 @@ function makeWorld({ synthMs = 300, playMs = 120, contentType = 'audio/mpeg', fa
     });
     assert.equal(captured, snapshot, '应捕获到实时队列对象本身');
     console.log('场景5 队列捕获 OK');
+}
+
+// 场景6：第二轮首段收集时路数被上一轮预合成占满，段落排队等补填
+// v2.0.0 每批只试填一次就整批放弃，第二段等轮到才合成，首段结束停一截。
+{
+    const started = [];
+    const callOriginal = async (text) => {
+        started.push(text);
+        await sleep(200);
+        return new Response(new TextEncoder().encode(text), {
+            headers: { 'Content-Type': 'audio/mpeg' },
+        });
+    };
+    const controller = createController({ concurrency: 4, lookahead: 3 });
+    const job = (segmentText) => ({ name: '道渊', segmentType: 'other', segmentText, mes: segmentText });
+    const expandJob = async (j) => [{ text: j.segmentText, name: j.name, segmentType: 'other' }];
+    const request = (text, queue) => ({
+        providerId: 1, text, voiceId: 'rem', voiceMapKey: '道渊',
+        queue, callOriginal, expandJob, resolveVoice: async () => null,
+    });
+    // 第一轮：首段 + 预合成后 3 段，4 路占满
+    const first = controller.onGenerate(request('轮一首段。', [job('轮一二段。'), job('轮一三段。'), job('轮一四段。')]));
+    await sleep(30);
+    assert.equal(controller.pendingCount, 4, '第一轮应占满 4 路');
+    // 第二轮首段命中/新合成的同时收集后面 3 段，此时路数仍满
+    const second = controller.onGenerate(request('轮二首段。', [job('轮二二段。'), job('轮二三段。'), job('轮二四段。')]));
+    await sleep(30);
+    assert.ok(!started.includes('轮二二段。'), '路数满时第二轮二段先排队');
+    await Promise.all([first, second]);
+    await sleep(500);
+    console.log('场景6 合成顺序:', started);
+    assert.ok(started.includes('轮二二段。'), '路数空出来后应自动补填第二轮二段，不等下一次 onGenerate');
+    assert.ok(started.includes('轮二三段。') && started.includes('轮二四段。'), '第二轮后面段落都应补填启动');
+    assert.equal(new Set(started).size, started.length, '每段只合成一次');
+    console.log('场景6 路数占满排队补填 OK');
+}
+
+// 场景7：连续两轮朗读（第二轮在第一轮播完前入队），轮间首段到二段不等
+{
+    const round1 = ['第一轮一段。', '第一轮二段。', '第一轮三段。'];
+    const round2 = ['第二轮一段。', '第二轮二段。', '第二轮三段。', '第二轮四段。'];
+    const all = [...round1, ...round2];
+    const world = makeWorld({
+        synthMs: 250, playMs: 100,
+        worldLines: round1, worldExpected: all,
+    });
+    const runPromise = world.run(8000, all.length);
+    await sleep(350); // 第一轮还在播，第二轮入队（新消息自动朗读）
+    for (const mes of round2) {
+        world.ttsJobQueue.push({ mes, name: '道渊', id: 2, manual: false });
+    }
+    await runPromise;
+    console.log('场景7 播放:', world.played, '段间空等(ms):', world.gaps,
+        '合成:', world.started.map(s => s.text));
+    assert.deepEqual(world.played, all, '两轮每段播自己，不重复不串段不停止');
+    assert.equal(world.started.length, all.length, '两轮每段只合成一次');
+    assert.ok(world.gaps.every(g => g < 150), `两轮段间空等应远小于合成 250ms，实际 ${world.gaps}`);
+    console.log('场景7 连续两轮 OK');
 }
 
 console.log('全部测试通过');
