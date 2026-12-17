@@ -5,6 +5,11 @@ import {
     armAudioQueue,
     shouldKickPlayback,
     captureTtsState,
+    stripTtsTags,
+    stripSkippedBlocks,
+    parseProviderImports,
+    dedupeProviderSpecifiers,
+    providerSpecifiersForEntry,
 } from '../index.js';
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -343,6 +348,296 @@ function makeWorld({ synthMs = 300, playMs = 120, contentType = 'audio/mpeg', fa
     assert.equal(world.started.length, texts.length, '每段只合成一次');
     assert.ok(world.gaps.every(g => g < 150), `前三段段间空等应远小于合成 400ms，实际 ${world.gaps}`);
     console.log('场景9 慢合成短播放前三段不等 OK');
+}
+
+// 场景10：v2.1.0 内置挡标签——孤立闭标签、跨段块、logic_check、变量尾巴
+{
+    assert.equal(stripTtsTags('</selection>').trim(), '', '孤立 </selection> 不念');
+    assert.equal(stripTtsTags('正文。</selection>').trim(), '正文。');
+    assert.equal(stripTtsTags('<logic_check>审理过程</logic_check>正文。').trim(), '正文。');
+    assert.equal(stripTtsTags('<selection><font>1. 选项</font></selection>').trim(), '');
+    assert.equal(stripTtsTags('{"op":"replace","path":"/x","value":1}').trim(), '', 'JSONPatch 行不念');
+    // 跨段：开标签、内容、闭标签在不同段，带状态一路挡
+    let state = {};
+    const parts = ['正文一。', '<selection>', '<font>1. 选项一</font>', '</selection>', '正文二。',
+        '<UpdateVariable>', '{"op":"delta","path":"/人物/神识","value":-2}', '</UpdateVariable>',
+        '<StatusPlaceHolderImpl/>', '正文三。'];
+    const kept = [];
+    for (const part of parts) {
+        const result = stripSkippedBlocks(part, state);
+        state = { inside: result.inside };
+        if (result.text.trim()) kept.push(result.text.trim());
+    }
+    assert.deepEqual(kept, ['正文一。', '正文二。', '正文三。'], '跨段标签块全挡');
+    console.log('场景10 内置挡标签 OK');
+}
+
+// 场景11：道渊式队列（标签拆段）零重复、零标签合成；声线 ID 写法不同也命中
+{
+    const worldLines = [
+        '第一段正文。', '第二段正文。',
+        '<selection>', '<font>1. 合理正常</font>', '<font>2. 快速推进</font>', '</selection>',
+        '第三段正文。',
+        '<UpdateVariable>', '{"op":"replace","path":"/状态","value":"x"}', '</UpdateVariable>',
+        '<StatusPlaceHolderImpl/>',
+        '第四段正文。',
+    ];
+    const worldExpected = ['第一段正文。', '第二段正文。', '第三段正文。', '第四段正文。'];
+    const world = makeWorld({
+        synthMs: 120, playMs: 50, worldLines, worldExpected,
+    });
+    await world.controller.prefetchFromQueue({
+        providerId: 1, voiceId: '中文声线名', voiceMapKey: '道渊',
+        queue: world.ttsJobQueue, callOriginal: world.callOriginal,
+        expandJob: j => expandTtsJob(j, settings, {}),
+        // 预合成解析出的 voiceId 与正式调用不同写法，靠角色名+文本命中
+        resolveVoice: async () => ({ voiceId: 'voice-id-123', voiceMapKey: '道渊' }),
+    });
+    await world.run(8000, worldExpected.length);
+    console.log('场景11 播放:', world.played, '合成:', world.started.map(s => s.text));
+    assert.deepEqual(world.played, worldExpected, '只播正文，不念标签');
+    assert.equal(world.started.length, worldExpected.length, '每段只合成一次，零重复');
+    assert.ok(world.started.every(s => !s.text.includes('<')), '合成文本不带标签');
+    console.log('场景11 道渊式拆段零重复 OK');
+}
+
+// 场景12：纯标签段正式调用不合成（静音回放）
+{
+    let calls = 0;
+    const controller = createController({});
+    const response = await controller.onGenerate({
+        providerId: 1, text: '</selection>', voiceId: 'rem', voiceMapKey: '道渊',
+        queue: [], expandJob: async () => [], resolveVoice: async () => null,
+        callOriginal: async () => { calls++; throw new Error('不该合成'); },
+    });
+    const blob = await response.blob();
+    assert.equal(calls, 0, '纯标签段零合成');
+    assert.ok(blob.type.startsWith('audio/'), '静音也是 audio/*');
+    console.log('场景12 纯标签段零合成 OK');
+}
+
+// 场景13：v2.1.1 供应商发现——zh2 入口只 import *-zh2.js，去重防双份
+{
+    const zh2Source = [
+        "import { OpenAICompatibleTtsProvider } from './openai-compatible-zh2.js';",
+        "import { EdgeTtsProvider } from './edge-zh2.js';",
+        "import './novel-zh2.js';",
+        "import { x } from '../utils.js';",
+    ].join('\n');
+    assert.deepEqual(parseProviderImports(zh2Source),
+        ['./openai-compatible-zh2.js', './edge-zh2.js', './novel-zh2.js']);
+    const zh2Specs = providerSpecifiersForEntry(zh2Source, { zh2Entry: true });
+    assert.deepEqual(zh2Specs,
+        ['./openai-compatible-zh2.js', './edge-zh2.js', './novel-zh2.js'],
+        'zh2 入口只 import 它实际引用的 zh2 供应商，不混非 zh2 名单');
+    assert.ok(zh2Specs.every(s => s.endsWith('-zh2.js')));
+    // zh2 入口解析为空：已知名单映射成 -zh2.js 兜底，仍不混非 zh2
+    const zh2Fallback = providerSpecifiersForEntry('', { zh2Entry: true });
+    assert.ok(zh2Fallback.length > 0 && zh2Fallback.every(s => s.endsWith('-zh2.js')));
+    // 普通入口：实际引用 + 已知名单，非 zh2 兼容
+    const plainSpecs = providerSpecifiersForEntry(
+        "import { A } from './openai-compatible.js';", { zh2Entry: false });
+    assert.ok(plainSpecs.includes('./openai-compatible.js'));
+    assert.ok(plainSpecs.includes('./edge.js'), '普通环境已知名单兜底');
+    // 去重：同一供应商 zh2+非 zh2 只留 zh2 一份，顺序稳定
+    assert.deepEqual(
+        dedupeProviderSpecifiers(['./edge.js', './openai.js', './edge-zh2.js', './openai.js']),
+        ['./edge-zh2.js', './openai.js']);
+    assert.deepEqual(
+        dedupeProviderSpecifiers(['./edge-zh2.js', './edge.js']),
+        ['./edge-zh2.js']);
+    console.log('场景13 zh2 供应商发现与去重 OK');
+}
+
+// ---------- v2.1.2 真机形态回归（2026-12-16 23:34 道渊实测） ----------
+// 原文约 4066 字：logic_check 审理 + 正文 5 段 + selection 四选项 +
+// UpdateVariable + 尾部占位符。真机合成 85+457+318+21=881 字 ≈ 正文 2.20 倍，
+// selection/尾部疑似漏念、后段重复合成。本地旧测试队列是预拆好的逐行 job，
+// 没覆盖整条 job 展开、正式逐段消费开标签后选项漏出、供应商实例变化。
+const realBody = [
+    '第一段正文，山门外的雪落得很静，她站在台阶下等了很久，袖口被风吹得轻轻发抖，却还是没有回头看一眼身后的人。',
+    '第二段正文，他把伞往她那边倾了倾，自己半边肩膀都湿透了，嘴上却只说了一句走吧，前面就是客栈，热水已经烧好了。',
+    '第三段正文，屋里炭火正旺，她捧着热茶小口喝着，听他讲起山下集市的新鲜事，眼睛一点点亮起来，连疲惫都散了大半。',
+    '第四段正文，夜里风声渐紧，他检查了门窗，又把剑放在枕边，低声说今晚好好睡，明天的路再难，也有人陪你一起走。',
+    '第五段正文，天亮时雪停了，她推开窗，看见院里梅花开得正好，回头冲他笑，说等回来的时候，要在这里种一棵新的。',
+];
+const realRaw = [
+    '<logic_check>',
+    '审理过程：核对人物状态、时间地点、因果链与前后文一致性，逐项检查无误后才输出正文，审查内容绝不能念出来。'.repeat(22),
+    '</logic_check>',
+    ...realBody,
+    '<selection>',
+    '<font>1. 合理正常：先在客栈休整一夜，明早再上山查看情况，稳妥行事不冒进。</font>',
+    '<font>2. 快速推进：连夜赶往山门，抢在对方之前拿到线索，不给他们反应的机会。</font>',
+    '<font>3. 亲密/涩涩：留在屋里陪她说话，气氛渐渐暧昧起来，关系更进一步。</font>',
+    '<font>4. 极致涩涩：把这一夜过得再大胆些，两个人都不再克制自己的心意。</font>',
+    '</selection>',
+    '<UpdateVariable>',
+    ...Array.from({ length: 30 }, (_, i) =>
+        `{"op":"replace","path":"/人物/状态${i}","value":"数值与描述填充内容第${i}项，用于模拟变量更新块的真实体积"}`),
+    '</UpdateVariable>',
+    '<StatusPlaceHolderImpl/>',
+].join('\n');
+const realBodyChars = realBody.join('').length;
+assert.ok(realRaw.length > 3500, `模拟原文应为 4066 字级，实际 ${realRaw.length}`);
+
+// 场景14：整条 job 展开必须按段拆（借鉴 Gemini 版 split('\n') 逐行清洗机制），
+// 不能压成一整段 blob，否则与正式逐段调用缓存键对不上、重复合成。
+{
+    const pieces = await expandTtsJob({ mes: realRaw, name: '道渊' }, settings, {});
+    console.log('场景14 整条展开:', pieces.map(p => p.text.length), '原文', realRaw.length);
+    assert.deepEqual(pieces.map(p => p.text), realBody,
+        '整条展开应恰好是正文 5 段，logic_check/selection/UpdateVariable/占位符零段');
+    assert.equal(pieces.reduce((s, p) => s + p.text.length, 0), realBodyChars, '展开总字数 = 正文字数');
+    console.log('场景14 整条 job 按段展开 OK');
+}
+
+// 场景15：整条队列 + worker 按行拆 + poll 预取与正式调用并发（真机形态）
+// 合成总字数 ≈ 正文（倍数 ≈1.0），播放恰好正文 5 段，零选项/变量/占位符合成。
+{
+    const started = [];
+    const played = [];
+    const callOriginal = async (text) => {
+        started.push(text);
+        await sleep(90);
+        return new Response(new TextEncoder().encode(text), { headers: { 'Content-Type': 'audio/mpeg' } });
+    };
+    const controller = createController({ concurrency: 4, lookahead: 6 });
+    const queue = [{ mes: realRaw, name: '道渊', id: 1, manual: false }];
+    const expandJob = j => expandTtsJob(j, settings, {});
+    const req = (extra = {}) => ({
+        providerId: 1, voiceId: 'rem', voiceMapKey: '道渊', queue, callOriginal, expandJob,
+        resolveVoice: async () => null, ...extra,
+    });
+    let busy = false;
+    async function worker() {
+        if (busy || !queue.length) return;
+        busy = true;
+        const job = queue.shift();
+        try {
+            if (job.segmentText && job.segmentType) {
+                const resp = await controller.onGenerate(req({ text: job.segmentText }));
+                const text = await (await resp.blob()).text();
+                if (text.trim()) played.push(text);
+            } else if (job.mes && job.mes.includes('\n')) {
+                const lines = job.mes.split('\n').filter(l => l.length > 0)
+                    .map(mes => ({ mes, name: job.name, id: job.id, manual: false }));
+                queue.unshift(...lines);
+            } else {
+                const cleaned = (job.mes || '')
+                    .replace(/<selection>[\s\S]*?<\/selection>|<UpdateVariable>[\s\S]*?<\/UpdateVariable>/g, '')
+                    .replace(/\s+/g, ' ').trim();
+                if (cleaned) queue.unshift({ name: job.name, segmentType: 'other', segmentText: cleaned, mes: job.mes, id: job.id });
+            }
+        } finally { busy = false; }
+    }
+    const poll = setInterval(() => { controller.prefetchFromQueue(req()).catch(() => {}); }, 30);
+    const work = setInterval(worker, 50);
+    const t0 = Date.now();
+    while (Date.now() - t0 < 8000 && (queue.length || busy)) await sleep(50);
+    await sleep(600);
+    clearInterval(poll);
+    clearInterval(work);
+    const totalChars = started.reduce((s, t) => s + t.length, 0);
+    console.log('场景15 合成字数序列:', started.map(t => t.length),
+        '总字数', totalChars, '倍数', (totalChars / realBodyChars).toFixed(2),
+        '播放字数序列:', played.map(t => t.length));
+    assert.deepEqual(played, realBody, '只播正文 5 段，不念选项/变量/占位符，不重复');
+    assert.equal(started.length, realBody.length, '每段只合成一次');
+    assert.ok(totalChars / realBodyChars < 1.05, `合成倍数应 ≈1.0，实际 ${(totalChars / realBodyChars).toFixed(2)}`);
+    assert.ok(started.every(t => !t.includes('合理正常') && !t.includes('"op"')
+        && !t.includes('StatusPlaceHolder') && !t.includes('审理过程')), '标签块零合成');
+    console.log('场景15 真机形态整条队列零重复 OK');
+}
+
+// 场景16：正式逐段消费——开标签段先被正式调用吃掉后，选项行/变量行不能漏念；
+// 裸占位符词 StatusPlaceHolderImpl（21 字，真机尾部合成长度）零合成。
+{
+    const started = [];
+    const controller = createController({});
+    const callOriginal = async (text) => {
+        started.push(text);
+        return new Response(new TextEncoder().encode(text), { headers: { 'Content-Type': 'audio/mpeg' } });
+    };
+    const formal = text => controller.onGenerate({
+        providerId: 1, text, voiceId: 'rem', voiceMapKey: '道渊',
+        queue: [], expandJob: async () => [], resolveVoice: async () => null, callOriginal,
+    });
+    for (const text of [
+        '<logic_check>', '审理过程逐项核对中，这段不能念。', '</logic_check>',
+        realBody[0],
+        '<selection>',
+        '<font>1. 合理正常：先休整一夜。</font>',
+        '<font>2. 快速推进：连夜赶路。</font>',
+        '</selection>',
+        realBody[1],
+        '<UpdateVariable>', '{"op":"replace","path":"/状态","value":"x"}', '</UpdateVariable>',
+        'StatusPlaceHolderImpl',
+        realBody[2],
+    ]) {
+        await formal(text);
+    }
+    console.log('场景16 正式逐段合成:', started.map(t => t.length));
+    assert.deepEqual(started, [realBody[0], realBody[1], realBody[2]],
+        '开标签被吃掉后选项/变量仍不念，裸占位符零合成');
+    console.log('场景16 跨正式段挡标签 OK');
+}
+
+// 场景17：预合成与正式调用供应商实例不同（providerId 不同）也必须命中缓存，
+// 同文本同声线只合成一次（真机重复合成的另一条路）。
+{
+    const started = [];
+    const controller = createController({ concurrency: 4, lookahead: 6 });
+    const callOriginal = async (text) => {
+        started.push(text);
+        await sleep(60);
+        return new Response(new TextEncoder().encode(text), { headers: { 'Content-Type': 'audio/mpeg' } });
+    };
+    const queue = realBody.map(segmentText => ({ name: '道渊', segmentType: 'other', segmentText, mes: segmentText }));
+    await controller.prefetchFromQueue({
+        providerId: 1, voiceId: 'rem', voiceMapKey: '道渊', queue, callOriginal,
+        expandJob: j => expandTtsJob(j, settings, {}), resolveVoice: async () => null,
+    });
+    await sleep(200);
+    const resp = await controller.onGenerate({
+        providerId: 2, text: realBody[0], voiceId: 'rem', voiceMapKey: '道渊',
+        queue: queue.slice(1), callOriginal,
+        expandJob: j => expandTtsJob(j, settings, {}), resolveVoice: async () => null,
+    });
+    assert.equal(await (await resp.blob()).text(), realBody[0]);
+    await sleep(300);
+    console.log('场景17 合成字数序列:', started.map(t => t.length));
+    assert.equal(started.filter(t => t === realBody[0]).length, 1,
+        '供应商实例不同也只合成一次');
+    console.log('场景17 跨供应商实例缓存命中 OK');
+}
+
+// 场景18：并发多次提前预合成整条 job，队列不重复展开、不重复段落。
+{
+    const started = [];
+    const controller = createController({ concurrency: 4, lookahead: 6 });
+    const callOriginal = async (text) => {
+        started.push(text);
+        await sleep(50);
+        return new Response(new TextEncoder().encode(text), { headers: { 'Content-Type': 'audio/mpeg' } });
+    };
+    const queue = [{ mes: realRaw, name: '道渊', id: 1, manual: false }];
+    const req = {
+        providerId: 1, voiceId: 'rem', voiceMapKey: '道渊', queue, callOriginal,
+        expandJob: async (j) => { await sleep(20); return expandTtsJob(j, settings, {}); },
+        resolveVoice: async () => null,
+    };
+    await Promise.all([
+        controller.prefetchFromQueue(req),
+        controller.prefetchFromQueue(req),
+        controller.prefetchFromQueue(req),
+    ]);
+    await sleep(400);
+    console.log('场景18 队列段数:', queue.length, '合成字数序列:', started.map(t => t.length));
+    assert.equal(queue.length, realBody.length, '整条 job 只展开一次成正文 5 段，不重复');
+    assert.deepEqual(queue.map(j => j.segmentText), realBody);
+    assert.equal(started.length, realBody.length, '并发预合成每段只合成一次');
+    console.log('场景18 并发预合成不重复展开 OK');
 }
 
 console.log('全部测试通过');

@@ -18,8 +18,27 @@
 //   7. 队列一有新消息就提前预合成（不等首段正式合成才启动）：
 //      每轮前三段停、第四段才接上，就是管线慢三段填满；
 //      提前启动 + 往后排 6 段，首段播放时后面已经备好。
-// 不改声线、模型、预设，不加标记；选项/变量沿用默认 TTS 现有正则清洗。
+// 不改声线、模型、预设，不加标记。
+// v2.1.0：内置挡标签，不再只靠用户正则。按段朗读时 selection /
+// UpdateVariable / logic_check 等块会被拆到不同段落，用户正则
+// /<selection>[\s\S]*?<\/selection>/ 匹配不到孤立的 </selection>
+// 和变量尾巴，v2.0.2 真机因此多念两截标签、多合成约两成。
+// 现在：成对块、孤立开/闭标签、跨段未闭合块（队列扫描带状态）
+// 一律不合成；缓存键按归一文本+角色名，预合成与正式调用声线
+// ID 写法不同也命中，每段只合成一次。
 // 没有设置界面，扩展勾上即生效，取消勾选即恢复原样。
+// v2.1.1：供应商发现先解析家里实际入口 index-zh2.js 并 import 它
+// 实际引用的 *-zh2.js；普通环境仍兼容 index.js/非 zh2。同一供应商
+// 的 zh2 与非 zh2 只 import 一份（优先 zh2），防 TDZ/重复类/重复合成。
+// v2.1.0 只读 index.js 并 import 非 zh2 名单，家里真机包住 0 个供应商。
+// v2.1.2：修 2026-12-16 道渊真机合成 2.20 倍重复。根因是展开整条/
+// 剩余文本 job 时没按段拆，压成一整段 blob，与正式逐段调用缓存键
+// 对不上；开标签段被正式调用先吃掉后选项行漏念；裸占位符词
+// StatusPlaceHolderImpl（21 字）没挡；缓存键带供应商实例 ID，
+// 预合成与正式调用实例不同就重复合成。现在：整条 job 按 '\n'
+// 逐行展开并带跨行挡标签状态（借鉴 Gemini 版逐行清洗机制）；
+// 正式调用跨段记住未闭合块；缓存键只按声线+文本；队列收集串行化
+// 防并发展开重复段落，候选一收集到就增量 pump 不等整批。
 
 const CONCURRENCY = 4; // 同时合成路数
 const LOOKAHEAD = 6;   // 往后排队预合成的段数（路数仍 4，多的排队等补填）
@@ -45,6 +64,65 @@ export function regexFromString(input) {
     } catch {
         return undefined;
     }
+}
+
+// ---------- 内置挡标签 ----------
+// 这些块永远不该念：选项、变量更新、审理/思考、状态占位符。
+export const SKIP_BLOCK_TAGS = [
+    'selection', 'UpdateVariable', 'logic_check', 'Analyze', 'Analysis',
+    'think', 'thinking', 'reasoning', 'status', 'options', 'JSONPatch',
+    'StatusPlaceHolderImpl',
+];
+const SKIP_OPEN_RE = new RegExp(`<(${SKIP_BLOCK_TAGS.join('|')})\\b[^>]*>`, 'i');
+
+/**
+ * 去掉不该念的标签块，支持跨段状态：state.inside 是上一段打开
+ * 还没闭合的块名（按段拆开时开标签、内容、闭标签在不同段）。
+ * 返回 { text, inside }，inside 传给下一段继续。
+ */
+export function stripSkippedBlocks(text, state = {}) {
+    let rest = String(text ?? '');
+    // 增量校正/变量分析的纯文字尾巴，整段不念。
+    rest = rest.replace(/This is an incremental repair turn[\s\S]*$/i, '');
+    rest = rest.replace(/(?:^|\n)0\.\s*initialization[\s\S]*$/i, '');
+    let inside = state.inside || null;
+    let out = '';
+    while (rest) {
+        if (inside) {
+            const closeRe = new RegExp(`</${inside}\\s*>`, 'i');
+            const close = rest.match(closeRe);
+            if (!close) { rest = ''; break; }
+            rest = rest.slice(close.index + close[0].length);
+            inside = null;
+            continue;
+        }
+        const open = rest.match(SKIP_OPEN_RE);
+        if (!open) { out += rest; break; }
+        out += rest.slice(0, open.index);
+        rest = rest.slice(open.index + open[0].length);
+        if (!/\/\s*>$/.test(open[0])) inside = open[1];
+    }
+    // 孤立闭标签、占位符、其余标签本身不念（保留标签内正文，如 font 对话）。
+    out = out.replace(new RegExp(`</(?:${SKIP_BLOCK_TAGS.join('|')})\\s*>`, 'gi'), '');
+    out = out.replace(/<StatusPlaceHolderImpl\s*\/?>/gi, '');
+    out = out.replace(/<[^>]+>/g, '');
+    // 标签已被上游剥掉后剩下的裸占位符词（真机尾部合成恰好 21 字）不念。
+    out = out.replace(/\bStatusPlaceHolderImpl\b/g, '');
+    // 整段只剩裸标签名（如上游把 <> 剥掉的 selection）不念。
+    if (new RegExp(`^(?:${SKIP_BLOCK_TAGS.join('|')})$`, 'i').test(out.trim())) out = '';
+    // 变量块被拆散后剩下的纯 JSONPatch 行不念；已知四选项的纯文字行不念
+    // （selection 标签已被上游剥掉时，选项行靠已知标签识别）。
+    out = out.split('\n').filter(line =>
+        !/^\s*\[?\s*\{\s*"op"\s*:/.test(line)
+        && !/^\s*[1-4][.、]\s*(?:合理正常|快速推进|亲密|极致涩涩|也要涩涩)/.test(line)).join('\n');
+    // 正文与四选项被压成一行时（blob 正式调用），选项尾巴整截截掉。
+    const optionLabels = [...out.matchAll(/[1-4][.、]\s*(?:合理正常|快速推进|亲密\/涩涩|极致涩涩|也要涩涩)/g)];
+    if (optionLabels.length >= 3) out = out.slice(0, optionLabels[0].index);
+    return { text: out, inside };
+}
+
+export function stripTtsTags(text) {
+    return stripSkippedBlocks(text).text;
 }
 
 export function joinQuotedBlocks(text, separator = ' ... ') {
@@ -101,7 +179,7 @@ export function parseMessageSegments(text, multiVoice) {
 
 export function prepareFilteredText(raw, settings = {}, deps = {}) {
     const substitute = deps.substituteParams || (value => value);
-    let text = substitute(String(raw ?? ''));
+    let text = stripTtsTags(substitute(String(raw ?? '')));
     if (settings.skip_codeblocks) {
         if (deps.skipIndentedCode) text = text.replace(/^\s{4}.*$/gm, '').trim();
         text = text.replace(/```.*?```/gs, '').trim();
@@ -123,7 +201,7 @@ export function prepareFilteredText(raw, settings = {}, deps = {}) {
         text = joinQuotedBlocks(text, deps.separator || ' ... ');
     }
     text = text.replace(/!\[.*?]\([^)]*\)/g, '');
-    return text;
+    return stripTtsTags(text);
 }
 
 export function finalizeTtsText(text, charName, opts = {}) {
@@ -147,23 +225,44 @@ export function voiceMapKeyFor(charName, segmentType, multiVoice) {
  */
 export async function expandTtsJob(job, settings = {}, deps = {}) {
     if (job?.segmentText && job?.segmentType) {
-        return [{ text: job.segmentText, name: job.name, segmentType: job.segmentType }];
+        const cleaned = finalizeTtsText(stripTtsTags(job.segmentText), job.name, {
+            allowName2Display: Boolean(deps.allowName2Display),
+        });
+        if (!cleaned.trim()) return [];
+        return [{ text: cleaned, name: job.name, segmentType: job.segmentType }];
     }
     const sourceText = settings.narrate_translated_only
         ? (job?.extra?.display_text || job?.mes || '')
         : (job?.mes ?? '');
-    const prepared = prepareFilteredText(sourceText, settings, deps);
-    let processed = prepared;
-    if (typeof deps.processText === 'function') {
-        processed = await deps.processText(prepared);
+    // 按段朗读时默认 TTS 按 '\n' 逐行拆段（借鉴 Gemini 版逐行清洗机制）：
+    // 整条/剩余文本 job 必须同样逐行展开，带跨行挡标签状态。旧版整条
+    // 清洗压成一整段 blob，与正式逐段调用缓存键对不上，真机重复合成
+    // 约 2.20 倍、首个段间还要等 blob 合成。
+    const rawLines = settings.narrate_by_paragraphs
+        ? String(sourceText).split('\n').filter(line => line.length > 0)
+        : [String(sourceText)];
+    const pieces = [];
+    let inside = null;
+    for (const rawLine of rawLines) {
+        const stripped = stripSkippedBlocks(rawLine, { inside });
+        inside = stripped.inside;
+        if (!stripped.text.trim()) continue;
+        const prepared = prepareFilteredText(stripped.text, settings, deps);
+        let processed = prepared;
+        if (typeof deps.processText === 'function') {
+            processed = await deps.processText(prepared);
+        }
+        const finalized = finalizeTtsText(processed, job?.name, {
+            allowName2Display: Boolean(deps.allowName2Display),
+        });
+        if (!String(finalized).trim()) continue;
+        for (const segment of parseMessageSegments(finalized, Boolean(settings.multi_voice_enabled))) {
+            if (segment.text && String(segment.text).trim()) {
+                pieces.push({ text: segment.text, name: job?.name, segmentType: segment.type });
+            }
+        }
     }
-    const finalized = finalizeTtsText(processed, job?.name, {
-        allowName2Display: Boolean(deps.allowName2Display),
-    });
-    if (!String(finalized).trim()) return [];
-    return parseMessageSegments(finalized, Boolean(settings.multi_voice_enabled))
-        .filter(segment => segment.text && String(segment.text).trim())
-        .map(segment => ({ text: segment.text, name: job?.name, segmentType: segment.type }));
+    return pieces;
 }
 
 // ---------- 实时队列捕获 ----------
@@ -265,6 +364,22 @@ export function responseFromBlob(blob, type, epoch) {
     return response;
 }
 
+export function silentResponse(epoch) {
+    // 44 字节 WAV 头 + 0 采样，默认 TTS 拿到 audio/* 正常入队播完。
+    const bytes = new Uint8Array(44);
+    const view = new DataView(bytes.buffer);
+    const writeAscii = (offset, value) => {
+        for (let i = 0; i < value.length; i++) bytes[offset + i] = value.charCodeAt(i);
+    };
+    writeAscii(0, 'RIFF'); view.setUint32(4, 36, true); writeAscii(8, 'WAVE');
+    writeAscii(12, 'fmt '); view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+    view.setUint32(24, 8000, true); view.setUint32(28, 16000, true);
+    view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+    writeAscii(36, 'data'); view.setUint32(40, 0, true);
+    return responseFromBlob(new Blob([bytes], { type: 'audio/wav' }), 'audio/wav', epoch);
+}
+
 async function packScalar(result) {
     if (typeof result === 'string') return { kind: 'string', value: result };
     if (result && typeof result.blob === 'function') {
@@ -319,9 +434,24 @@ export function createController(options = {}) {
     let desiredContext = null;
     let desiredSeq = 0;
     let collectSeq = 0;
+    let collectChain = Promise.resolve(); // 队列收集串行化，防并发展开重复段落
+    // 正式调用跨段未闭合块：开标签段被正式调用先吃掉后，后面的选项/
+    // 变量行到达时队列扫描状态已经丢了，靠这里继续挡。
+    let insideBlock = null;
+    let insideSuppressCount = 0;
 
     function keyOf(providerId, item) {
-        return [providerId, item.voiceId ?? '', item.voiceMapKey ?? '', item.text].join('\u0000');
+        // 预合成解析出的 voiceId 写法可能和正式调用不同（中文名 vs ID），
+        // 按角色名（去掉多声线后缀）+ 归一文本命中，避免同段合成两次。
+        // 不带供应商实例 ID：预合成用的实例（getVoice 时抓的）与正式
+        // 调用实例可能不是同一个，带上就会同段合成两次（真机 2.20 倍
+        // 的一条路）。同声线同文本的音频与实例无关。
+        void providerId;
+        const voiceKey = String(item.voiceMapKey ?? '')
+            .replace(/\s*\((?:"Quotes"|\*Text inside asterisks\*|Other text)\)$/, '')
+            .trim();
+        const textKey = stripTtsTags(item.text).replace(/\s+/g, ' ').trim();
+        return [voiceKey, textKey].join('\u0000');
     }
 
     function prune() {
@@ -374,10 +504,31 @@ export function createController(options = {}) {
      */
     async function promoteRawJobs(queue, expandJob) {
         if (!Array.isArray(queue) || typeof expandJob !== 'function') return;
-        const limit = Math.min(queue.length, lookahead + 6);
+        // 全队列扫描（上限 200）：标签块跨段时要带状态一路挡到底，
+        // 只扫前面几段，后面的选项/变量尾巴轮到时又会被念。
+        const limit = Math.min(queue.length, 200);
+        // 开标签已被正式调用吃掉时，从正式调用的未闭合状态接着挡。
+        let inside = insideBlock;
         for (let index = 0; index < limit && index < queue.length; index++) {
             const job = queue[index];
-            if (!job || (job.segmentText && job.segmentType)) continue;
+            if (!job) continue;
+            // 跨段挡标签：上一段打开的块没闭合，这段先按状态过滤。
+            const sourceField = job.segmentText && job.segmentType ? 'segmentText' : 'mes';
+            if (typeof job[sourceField] === 'string') {
+                const stripped = stripSkippedBlocks(job[sourceField], { inside });
+                inside = stripped.inside;
+                if (!stripped.text.trim()) {
+                    queue.splice(index, 1);
+                    index--;
+                    continue;
+                }
+                job[sourceField] = stripped.text;
+            }
+            if (job.segmentText && job.segmentType) {
+                job.segmentText = stripTtsTags(job.segmentText).replace(/\s+/g, ' ').trim();
+                if (!job.segmentText) { queue.splice(index, 1); index--; }
+                continue;
+            }
             let pieces = [];
             try {
                 pieces = await expandJob(job);
@@ -386,6 +537,12 @@ export function createController(options = {}) {
                 continue;
             }
             const usable = (pieces || []).filter(piece => piece?.text && String(piece.text).trim());
+            // await 期间 worker 可能已把这个 job 取走并换成它自己的片段；
+            // 按身份重新定位，找不到就跳过，绝不按过期下标 splice 掉
+            // 别的 job 或把同一段重复塞回队列。
+            const at = queue.indexOf(job);
+            if (at === -1) { index--; continue; }
+            index = at;
             if (!usable.length) {
                 queue.splice(index, 1);
                 index--;
@@ -401,7 +558,9 @@ export function createController(options = {}) {
                 segmentType: piece.segmentType || 'other',
                 segmentText: piece.text,
                 is_user: job.is_user,
-                mes: job.mes,
+                // mes 只留本段文本：留整条原文的话，片段字段一旦丢失
+                // 又会被展开成整条 blob 重复合成。
+                mes: piece.text,
                 extra: job.extra,
                 id: job.id ?? null,
                 manual: Boolean(job.manual),
@@ -435,7 +594,7 @@ export function createController(options = {}) {
         return { ...item, ...resolved };
     }
 
-    async function collectCandidates(request, epochAtStart, limit = lookahead) {
+    async function collectCandidates(request, epochAtStart, limit = lookahead, onCandidate = null) {
         const queue = request.queue;
         if (!Array.isArray(queue) || !queue.length) return [];
         await promoteRawJobs(queue, request.expandJob);
@@ -457,7 +616,12 @@ export function createController(options = {}) {
                     request,
                 );
                 if (epoch !== epochAtStart) return [];
-                if (item) candidates.push(item);
+                if (item) {
+                    candidates.push(item);
+                    // 一收集到就交给 pump 启动，不等整批收集完——
+                    // 整批等待是首个段间空档的一部分。
+                    onCandidate?.(item);
+                }
             }
         }
         return candidates;
@@ -483,27 +647,39 @@ export function createController(options = {}) {
         }
     }
 
-    /** 收集队列前面几段进待预合成队列并 pump（合并去重，不冲掉旧的）。 */
-    async function enqueueCandidates(request, limit = lookahead) {
+    /** 收集队列前面几段进待预合成队列并 pump（合并去重，不冲掉旧的）。
+     *  poll 与正式调用会同时触发收集，必须串行化：并发 promote 同一
+     *  队列会按过期下标 splice，把同一段重复塞回队列重复合成。 */
+    function enqueueCandidates(request, limit = lookahead) {
+        const run = collectChain.then(() => enqueueCandidatesInner(request, limit));
+        collectChain = run.catch(() => {});
+        return run;
+    }
+
+    async function enqueueCandidatesInner(request, limit = lookahead) {
         const epochAtStart = epoch;
         const seq = ++collectSeq;
-        const candidates = await collectCandidates(request, epochAtStart, limit);
-        if (epoch !== epochAtStart || seq < desiredSeq) return candidates;
+        if (seq < desiredSeq) return [];
         desiredSeq = seq;
-        const seen = new Set(desired.map(item => keyOf(request.providerId, item)));
-        for (const item of candidates) {
-            const key = keyOf(request.providerId, item);
-            const existing = cache.get(key);
-            if (existing && existing.epoch === epochAtStart) continue;
-            if (!seen.has(key)) { desired.push(item); seen.add(key); }
-        }
-        desired = desired.slice(0, 16);
         desiredContext = {
             providerId: request.providerId,
             callOriginal: request.callOriginal,
             epoch: epochAtStart,
         };
-        pump();
+        const seen = new Set(desired.map(item => keyOf(request.providerId, item)));
+        const candidates = await collectCandidates(request, epochAtStart, limit, (item) => {
+            if (epoch !== epochAtStart) return;
+            const key = keyOf(request.providerId, item);
+            const existing = cache.get(key);
+            if (existing && existing.epoch === epochAtStart) return;
+            if (!seen.has(key)) {
+                desired.push(item);
+                seen.add(key);
+                desired = desired.slice(0, 16);
+                pump(); // 增量启动，不等整批
+            }
+        });
+        if (epoch === epochAtStart) pump();
         return candidates;
     }
 
@@ -520,10 +696,54 @@ export function createController(options = {}) {
      * 默认 TTS 每次调用 generateTts 都走这里。
      * 当前段立刻开始合成（或命中预合成），后面几段同时并行预合成。
      */
+    function looksLikeBlockContent(text, inside) {
+        if (/^\s*\[?\s*\{\s*"op"\s*:/.test(text)) return true;
+        if (inside === 'selection' && /^\s*[1-4][.、]/.test(text)) return true;
+        if (/^\s*[1-4][.、]\s*(?:合理正常|快速推进|亲密|极致涩涩|也要涩涩)/.test(text)) return true;
+        if (['logic_check', 'Analyze', 'Analysis', 'think', 'thinking', 'reasoning'].includes(inside)) return true;
+        if (inside === 'UpdateVariable' && /^[\s\[\]{},:"0-9a-zA-Z_\/.-]+$/.test(text)) return true;
+        return false;
+    }
+
     async function onGenerate(request) {
         const epochAtStart = epoch;
+        const rawText = String(request.text ?? '');
+        let cleanedText;
+        if (insideBlock) {
+            // 上一段打开的块还没闭合：带状态清洗。闭标签在本段时，
+            // 闭标签后的正文照常念；没闭合且本段像块内容就整段静音；
+            // 不像块内容（闭标签丢了）就放行正文，不误吞。
+            const stripped = stripSkippedBlocks(rawText, { inside: insideBlock });
+            const plain = stripTtsTags(rawText).replace(/\s+/g, ' ').trim();
+            if (stripped.inside && plain && !looksLikeBlockContent(plain, insideBlock)
+                && insideSuppressCount < 30) {
+                insideBlock = null;
+                insideSuppressCount = 0;
+                cleanedText = plain;
+            } else {
+                insideBlock = stripped.inside;
+                insideSuppressCount = stripped.inside ? insideSuppressCount + 1 : 0;
+                if (insideSuppressCount >= 30) { insideBlock = null; insideSuppressCount = 0; }
+                cleanedText = stripped.text.replace(/\s+/g, ' ').trim();
+            }
+        } else {
+            const stripped = stripSkippedBlocks(rawText);
+            insideBlock = stripped.inside;
+            insideSuppressCount = 0;
+            cleanedText = stripped.text.replace(/\s+/g, ' ').trim();
+        }
+        if (!cleanedText) {
+            // 纯标签段（孤立 </selection> 等）：不合成、不扣费，
+            // 回一段静音让默认队列正常走完这一段。
+            log('跳过纯标签段', request.text);
+            // 静音段也触发收集，后面正文段提前预合成，段间不等。
+            if (Array.isArray(request.queue) && request.queue.length) {
+                enqueueCandidates(request).catch(error => log('预合成流水线失败', error));
+            }
+            return silentResponse(epochAtStart);
+        }
         const current = {
-            text: request.text,
+            text: cleanedText,
             voiceId: request.voiceId,
             voiceMapKey: request.voiceMapKey ?? '',
         };
@@ -563,6 +783,8 @@ export function createController(options = {}) {
             voiceCache.clear();
             desired = [];
             desiredContext = null;
+            insideBlock = null;
+            insideSuppressCount = 0;
             if (reason) log('清队列', reason);
         },
         get epoch() { return epoch; },
@@ -572,10 +794,74 @@ export function createController(options = {}) {
     };
 }
 
+// ---------- 供应商发现（zh2 入口优先，去重） ----------
+
+export const KNOWN_PROVIDER_SPECIFIERS = [
+    './openai-compatible.js', './openai.js', './minimax.js', './volcengine.js',
+    './elevenlabs.js', './edge.js', './novel.js', './azure.js', './kokoro.js',
+    './gpt-sovits-v2.js', './gpt-sovits-adapter.js', './cosyvoice.js',
+    './chatterbox.js', './electronhub.js', './chutes.js', './pollinations.js',
+    './google-native.js', './google-translate.js', './tts-webui.js',
+    './alltalk.js', './xtts.js', './vits.js', './gsvi.js', './sbvits2.js',
+    './coqui.js', './silerotts.js', './speecht5.js', './grok.js', './mimo.js',
+];
+
+/** 从 TTS 入口源码里解析它实际 import 的同目录 .js（from / 裸 import）。 */
+export function parseProviderImports(source) {
+    const specs = [];
+    const seen = new Set();
+    const re = /(?:from\s+|import\s+)['"](\.\/[^'"]+\.js)['"]/g;
+    for (const match of String(source ?? '').matchAll(re)) {
+        if (!seen.has(match[1])) { seen.add(match[1]); specs.push(match[1]); }
+    }
+    return specs;
+}
+
+/**
+ * 同一供应商的 zh2 与非 zh2 只留一份，优先 *-zh2.js
+ * （家里实际加载的是 zh2 那份类，包非 zh2 的类等于没包，
+ * 两份都 import 还会 TDZ/重复类）。保持首次出现顺序。
+ */
+export function dedupeProviderSpecifiers(specifiers) {
+    const byBase = new Map();
+    for (const spec of specifiers || []) {
+        const base = String(spec).replace(/-zh2(\.js)$/, '$1');
+        const existing = byBase.get(base);
+        if (!existing || (/-zh2\.js$/.test(spec) && !/-zh2\.js$/.test(existing))) {
+            byBase.set(base, spec);
+        }
+    }
+    const out = [];
+    const emitted = new Set();
+    for (const spec of specifiers || []) {
+        const base = String(spec).replace(/-zh2(\.js)$/, '$1');
+        if (emitted.has(base)) continue;
+        emitted.add(base);
+        out.push(byBase.get(base));
+    }
+    return out;
+}
+
+/**
+ * 按实际入口决定要 import 的供应商：
+ * - zh2 入口：只用它实际引用的 *-zh2.js（解析为空才把已知名单
+ *   映射成 -zh2.js 兜底），绝不混入非 zh2。
+ * - 普通入口：实际引用 + 已知名单兜底，去重（同名优先 zh2）。
+ */
+export function providerSpecifiersForEntry(source, { zh2Entry = false } = {}) {
+    const parsed = parseProviderImports(source);
+    if (zh2Entry) {
+        if (parsed.length) return dedupeProviderSpecifiers(parsed);
+        return KNOWN_PROVIDER_SPECIFIERS.map(spec => spec.replace(/\.js$/, '-zh2.js'));
+    }
+    return dedupeProviderSpecifiers([...parsed, ...KNOWN_PROVIDER_SPECIFIERS]);
+}
+
 // ---------- 酒馆里初始化（Node 测试时跳过） ----------
 
 const status = {
     wrappedProviders: 0,
+    ttsEntry: '',
     workerCaptured: false,
     queueCaptured: false,
     last: '—',
@@ -768,14 +1054,13 @@ async function init() {
         }
         const captured = takeSnapshot();
         const ttsSettings = extensionSettings.tts || {};
-        if (!ttsSettings.narrate_by_paragraphs) {
-            // 整条读只有一次合成，没有段间可治，原样放行。
-            return original.call(provider, text, voiceId, voiceMapKey);
-        }
+        // 整条读没有段间可治、不预取队列，但仍走挡标签清洗：
+        // selection/UpdateVariable/占位符在整条形态下也不能漏念。
         return controller.onGenerate(buildRequest(provider, original, captured, ttsSettings, {
             text,
             voiceId,
             voiceMapKey,
+            queue: ttsSettings.narrate_by_paragraphs ? (captured?.ttsJobQueue || []) : [],
         }));
     }
 
@@ -823,28 +1108,25 @@ async function init() {
         status.wrappedProviders += 1;
     }
 
-    // 供应商模块：先读默认 TTS 源码发现它实际 import 的（TauriTavern 可能多加），
-    // 再用已知名单兜底。任一模块 import 失败不影响其他。
-    const indexUrl = new URL('../../tts/index.js', import.meta.url);
-    const specifiers = new Set([
-        './openai-compatible.js', './openai.js', './minimax.js', './volcengine.js',
-        './elevenlabs.js', './edge.js', './novel.js', './azure.js', './kokoro.js',
-        './gpt-sovits-v2.js', './gpt-sovits-adapter.js', './cosyvoice.js',
-        './chatterbox.js', './electronhub.js', './chutes.js', './pollinations.js',
-        './google-native.js', './google-translate.js', './tts-webui.js',
-        './alltalk.js', './xtts.js', './vits.js', './gsvi.js', './sbvits2.js',
-        './coqui.js', './silerotts.js', './speecht5.js', './grok.js', './mimo.js',
-    ]);
-    try {
-        const response = await fetch(indexUrl);
-        if (response.ok) {
+    // 供应商模块：优先家里实际入口 index-zh2.js，import 它实际引用的
+    // *-zh2.js；没有 zh2 入口才读普通 index.js + 已知名单兜底。
+    // 同一供应商 zh2/非 zh2 只 import 一份，防 TDZ/重复类。
+    // 任一模块 import 失败不影响其他。
+    let indexUrl = new URL('../../tts/index.js', import.meta.url);
+    let specifiers = providerSpecifiersForEntry('');
+    for (const entryName of ['index-zh2.js', 'index.js']) {
+        try {
+            const candidate = new URL(`../../tts/${entryName}`, import.meta.url);
+            const response = await fetch(candidate);
+            if (!response.ok) continue;
             const source = await response.text();
             skipIndentedCode = /replace\(\s*\/\^\\s\{4\}\.\*\$\/gm/.test(source);
-            for (const match of source.matchAll(/from\s+['"](\.\/[^'"]+\.js)['"]/g)) {
-                specifiers.add(match[1]);
-            }
-        }
-    } catch { /* 源码读不到就用已知名单 */ }
+            indexUrl = candidate;
+            specifiers = providerSpecifiersForEntry(source, { zh2Entry: entryName === 'index-zh2.js' });
+            status.ttsEntry = entryName;
+            break;
+        } catch { /* 这个入口读不到，试下一个 */ }
+    }
 
     for (const spec of specifiers) {
         try {
@@ -886,7 +1168,7 @@ async function init() {
 
     globalThis.ttsPrefetchStatus = status;
     console.info(
-        `[TTS预备队伍] v2 已启用：包住 ${status.wrappedProviders} 个供应商，`
+        `[TTS预备队伍] v2.1.2 已启用（入口 ${status.ttsEntry || 'index.js'}）：包住 ${status.wrappedProviders} 个供应商，`
         + `worker ${status.workerCaptured ? '已抓' : '未抓'}，念当前段时并行预合成后 ${LOOKAHEAD} 段`,
     );
 }
